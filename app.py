@@ -1,4 +1,7 @@
 import re
+import json
+import os
+import redis
 import sqlite3
 from flask import Flask,request,redirect, jsonify
 from datetime import datetime,timezone,timedelta
@@ -12,6 +15,40 @@ DB_FILE = "urls.db"
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 RESERVED={"shorten","stats"}
 ALIAS_PATTERN = re.compile(r"[A-Za-z0-9]{3,30}")
+
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+CACHE_TTL =300
+
+cache = redis.Redis.from_url(
+    REDIS_URL,
+    decode_responses=True,
+    socket_connect_timeout=1,
+    socket_timeout=1,
+)
+def cache_get(code):
+    try:
+        val=cache.get("url:"+code)
+        if val is not None:
+            return json.loads(val)#turnns back into dict
+    except redis.RedisError:
+        return None
+    return None
+
+def cache_set(code,data):
+    ttl = CACHE_TTL
+
+    if data["expires_at"] is not None:
+        remain=(datetime.fromisoformat(data["expires_at"])-datetime.now(timezone.utc)).total_seconds()
+        if remain<=0:
+            return 
+        ttl= min(ttl,max(1,int(remain)))
+    
+    try:
+        cache.setex("url:"+code,ttl,json.dumps(data))
+    except redis.RedisError:
+        pass#means the ignore the error and run the code 
+
+
 
 def get_db():
     conn = sqlite3.connect(DB_FILE)
@@ -156,35 +193,45 @@ def shorten():
 @app.route("/<code>")
 def go(code):
     conn = get_db()
-    row = conn.execute(
-        "SELECT id,long_url,expires_at FROM urls WHERE short_code = ?", (code,)
-    ).fetchone()
 
-    if row is None:
-        conn.close()
-        return jsonify({"error": "Short link not found"}), 404
-    # check  expiry 
-    if row["expires_at"] is not None:
-        if datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
+    data = cache_get(code)
+    cache_status = "HIT"
+
+    if data is None:# cache miss ho gaya
+        cache_status = "MISS"
+        row = conn.execute(
+            "SELECT id, long_url, expires_at FROM urls WHERE short_code = ?", (code,)
+        ).fetchone()
+
+        if row is None:
+            conn.close()
+            return jsonify({"error": "Short link not found"}), 404
+
+        data = dict(row)
+        cache_set(code, data)# add that in caccche
+
+    # since now data has value it checks expiry in both conditions 
+    if data["expires_at"] is not None:
+        if datetime.fromisoformat(data["expires_at"]) <= datetime.now(timezone.utc):
             conn.close()
             return jsonify({"error": "This link has expired"}), 410
 
-    
-
     conn.execute(
-        "INSERT INTO clicks (url_id,clicked_at,ip,user_agent,referrer) values (?,?,?,?,?)",
-        (row["id"],
-        datetime.now(timezone.utc).isoformat(),
-        request.remote_addr,
-        request.headers.get("User-Agent"),
-        request.headers.get("Referer"),
+        "INSERT INTO clicks (url_id, clicked_at, ip, user_agent, referrer) VALUES (?, ?, ?, ?, ?)",
+        (
+            data["id"],
+            datetime.now(timezone.utc).isoformat(),
+            request.remote_addr,
+            request.headers.get("User-Agent"),
+            request.headers.get("Referer"),
         ),
     )
     conn.commit()
     conn.close()
 
-    return redirect(row["long_url"], code=302)
-
+    response = redirect(data["long_url"], code=302)
+    response.headers["X-Cache"] = cache_status         #hits and misses
+    return response
 
 # ye sab status check karne ke liye
 @app.route("/stats/<code>")
