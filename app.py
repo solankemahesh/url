@@ -18,6 +18,9 @@ ALIAS_PATTERN = re.compile(r"[A-Za-z0-9]{3,30}")
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 CACHE_TTL =300
+SHORTEN_LIMIT = 5
+SHORTEN_WINDOW = 60
+
 
 cache = redis.Redis.from_url(
     REDIS_URL,
@@ -49,6 +52,21 @@ def cache_set(code,data):
         pass#means the ignore the error and run the code 
 
 
+def cache_limit(name,limit,window):
+    key =f"rl:{name}:{request.remote_addr}"
+    try:
+        pipe = cache.pipeline()# created pipeline for the simulatous requests
+        pipe.incr(key)
+        pipe.expire(key,window, nx=True)# by usinf nx= ture is does not reset the couter after every request
+        pipe.ttl(key)# returns the time left
+        count, _, ttl = pipe.execute()
+    except redis.RedisError:
+        return True, 0# this is fail open
+    
+    if count >limit:
+        return False,max(ttl,1)
+    
+    return True,0
 
 def get_db():
     conn = sqlite3.connect(DB_FILE)
@@ -105,6 +123,13 @@ def encode(num):
 #short code banane ke liye
 @app.route("/shorten",methods=["POST"])
 def shorten():
+    allowed, retry_after = cache_limit("shorten", SHORTEN_LIMIT,SHORTEN_WINDOW)
+    if not allowed:
+        response = jsonify({"error":"too many requests, bass kar bhaiii"})
+        response.status_code = 429
+        response.headers["Retry-After"]= str(retry_after)
+        return response
+
     data = request.get_json(silent=True) or {}
     long_url=data["long_url"]
     alias=data.get("alias")
