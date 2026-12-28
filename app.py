@@ -3,8 +3,10 @@ import json
 import os
 import redis
 import sqlite3
-from flask import Flask,request,redirect, jsonify
+from flask import Flask,request,redirect, jsonify,send_file
 from datetime import datetime,timezone,timedelta
+import io
+import segno
 
 #there are main three tables one is urls, second one is clicks which
 #has a forign key which points to the id in the url table
@@ -13,7 +15,7 @@ app = Flask(__name__)
 
 DB_FILE = "urls.db"
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-RESERVED={"shorten","stats"}
+RESERVED={"shorten","stats","qr"}
 ALIAS_PATTERN = re.compile(r"[A-Za-z0-9]{3,30}")
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
@@ -209,7 +211,27 @@ def shorten():
     return jsonify({"short_url": request.host_url + code,"expires_at":expires_at}), 201
 
 
+@app.route("/qr/<code>")
+def qr(code):
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id FROM urls WHERE short_code = ?", (code,)
+    ).fetchone()
+    conn.close()
 
+    if row is None:
+        return jsonify({"error": "Short link not found"}), 404
+
+    url = request.host_url + code
+
+    buf = io.BytesIO()
+    q = segno.make(url, error="m")
+    q.save(buf, kind="png", scale=10, border=4)
+    buf.seek(0)
+
+    res = send_file(buf, mimetype="image/png")
+    res.headers["Cache-Control"] = "public, max-age=86400"
+    return res
         
 
 
